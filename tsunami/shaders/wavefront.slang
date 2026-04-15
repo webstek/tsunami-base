@@ -39,6 +39,22 @@ float4 openpbr_sample_3d_impl(int lut_id, float3 uvw) {
 [[vk::binding(9, 0)]] Texture2D<float4> openpbr_luts_2d[NUM_LUTS];
 [[vk::binding(10, 0)]] Texture3D<float4> openpbr_luts_3d[NUM_LUTS];
 [[vk::binding(12, 0)]] SamplerState g_material_sampler;
+
+// Wavefront per-pixel buffers ************************************************
+// ray_origin:  xyz = ray origin,   w = 1.0 if active, 0.0 if terminated
+// ray_dir:     xyz = ray direction, w = bounce index (as float)
+// throughput:  xyz = path throughput, w = last BSDF pdf
+// radiance:    xyz = accumulated radiance for this sample, w = unused
+// rng_state:   per-pixel PCG state
+// hit_data:    2 × float4 per pixel
+//   [2*idx+0] = float4(t, asfloat(instanceID), asfloat(primID), bary.x)
+//   [2*idx+1] = float4(bary.y, 0, 0, 0)   — t < 0 means miss
+[[vk::binding(19, 0)]] RWStructuredBuffer<float4> wf_ray_origin;
+[[vk::binding(20, 0)]] RWStructuredBuffer<float4> wf_ray_dir;
+[[vk::binding(21, 0)]] RWStructuredBuffer<float4> wf_throughput;
+[[vk::binding(22, 0)]] RWStructuredBuffer<float4> wf_radiance;
+[[vk::binding(23, 0)]] RWStructuredBuffer<uint>   wf_rng_state;
+[[vk::binding(24, 0)]] RWStructuredBuffer<float4> wf_hit_data;
 struct PushConstants {
     uint frame;
     uint material_count;
@@ -419,9 +435,221 @@ Ray makeRay(uint2 pixel, uint2 dims, float2 jitter) {
     return ray;
 }
 
-// TODO: path contribution update, closest hit shader, etc.
 
-// Entry point ****************************************************************
+// Wavefront kernel helpers ***************************************************
+
+uint pixelIndex(uint2 pixel, uint2 dims) { return pixel.y * dims.x + pixel.x; }
+
+// Stage 20: Generate primary rays, initialise per-pixel state.
+void wf_generate(uint2 pixel, uint2 dims) {
+    uint idx = pixelIndex(pixel, dims);
+    RNG rng = RNG::make(pixel, push.frame);
+    Ray ray = makeRay(pixel, dims, float2(rng.nextFloat(), rng.nextFloat()));
+
+    wf_ray_origin[idx]  = float4(ray.o, 1.0f);           // w=1 → active
+    wf_ray_dir[idx]     = float4(ray.u, 0.0f);            // w=bounce 0
+    wf_throughput[idx]   = float4(1.0f, 1.0f, 1.0f, 0.0f); // unit throughput
+    wf_radiance[idx]     = float4(0.0f, 0.0f, 0.0f, 0.0f); // zero radiance
+    wf_rng_state[idx]    = rng.state;
+}
+
+// Stage 21: Extend — trace active rays, write hit data.
+void wf_extend(uint2 pixel, uint2 dims) {
+    uint idx = pixelIndex(pixel, dims);
+    float4 ori = wf_ray_origin[idx];
+    if (ori.w < 0.5f) {
+        // Ray already terminated — mark miss.
+        wf_hit_data[2u * idx] = float4(-1.0f, 0, 0, 0);
+        return;
+    }
+    float4 dir = wf_ray_dir[idx];
+    Ray ray;
+    ray.o = ori.xyz;
+    ray.u = dir.xyz;
+
+    RayDesc rd;
+    rd.Origin    = ray.o;
+    rd.Direction = ray.u;
+    rd.TMin      = T_MIN;
+    rd.TMax      = T_MAX;
+
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFF, rd);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            q.CommitNonOpaqueTriangleHit();
+    }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+        wf_hit_data[2u * idx]      = float4(-1.0f, 0, 0, 0); // miss
+        wf_hit_data[2u * idx + 1u] = float4(0, 0, 0, 0);
+        return;
+    }
+    float  t    = q.CommittedRayT();
+    uint   inst = q.CommittedInstanceID();
+    uint   prim = q.CommittedPrimitiveIndex();
+    float2 bary = q.CommittedTriangleBarycentrics();
+    wf_hit_data[2u * idx]      = float4(t, asfloat(inst), asfloat(prim), bary.x);
+    wf_hit_data[2u * idx + 1u] = float4(bary.y, 0, 0, 0);
+}
+
+// Stage 22: Shade — evaluate material at hit, trace shadow ray (NEE),
+//           sample BSDF for next bounce, update throughput & radiance.
+void wf_shade(uint2 pixel, uint2 dims) {
+    uint idx = pixelIndex(pixel, dims);
+    float4 ori = wf_ray_origin[idx];
+    if (ori.w < 0.5f) return; // terminated
+
+    float4 hit0 = wf_hit_data[2u * idx];
+    float  t    = hit0.x;
+    if (t < 0.0f) {
+        // Miss — add sky contribution and terminate.
+        float3 dir     = wf_ray_dir[idx].xyz;
+        float3 tp      = wf_throughput[idx].xyz;
+        float3 sky     = float3(0, 0, 0);
+        if (push.skybox_enabled != 0u)
+            sky = skyColor(dir);
+        wf_radiance[idx]   = wf_radiance[idx] + float4(tp * sky, 0.0f);
+        wf_ray_origin[idx] = float4(ori.xyz, 0.0f); // deactivate
+        return;
+    }
+
+    uint   instID = asuint(hit0.y);
+    uint   primID = asuint(hit0.z);
+    float  bx     = hit0.w;
+    float  by     = wf_hit_data[2u * idx + 1u].x;
+    float2 bary   = float2(bx, by);
+
+    // Reconstruct shading info (reuses existing helpers)
+    float3 ray_dir = wf_ray_dir[idx].xyz;
+    Ray incoming;
+    incoming.o = ori.xyz;
+    incoming.u = ray_dir;
+
+    Hit   hit;
+    GPUMaterial mat;
+    // Full intersection reconstruction via intersectScene would re-trace;
+    // instead reconstruct from stored barycentrics:
+    VertexAttribs attr = fetchAttribs(instID, primID, bary);
+    hit.z          = t;
+    hit.uv         = attr.uv;
+    hit.instanceID = int(instID);
+    hit.primID     = int(primID);
+    hit.matIdx     = meshes_buf[NonUniformResourceIndex(instID)].matIndex;
+    mat            = materials_buf[NonUniformResourceIndex(hit.matIdx)];
+
+    float3x3 M    = (float3x3)meshes_buf[NonUniformResourceIndex(instID)].transform;
+    float3x3 Minv = (float3x3)meshes_buf[NonUniformResourceIndex(instID)].inverseTransform;
+    float3 N      = normalize(mul(attr.normal, Minv));
+    float3 T      = mul(attr.tangent.xyz, M);
+    float hand    = (attr.tangent.w < 0.0f) ? -1.0f : 1.0f;
+    if (determinant(M) < 0.0f) hand = -hand;
+    float3 Ng_local = cross(attr.p1 - attr.p0, attr.p2 - attr.p0);
+    float3 Ng       = normalize(mul(Ng_local, Minv));
+    float3 B        = normalize(hand * cross(N, T));
+
+    float3 N_world = N;
+    if (mat.normal_tex_index != NO_TEXTURE) {
+        float3 ntex = sample_tex(mat.normal_tex_index, attr.uv, float4(0.5,0.5,1.0,1.0)).xyz;
+        ntex        = ntex * 2.0 - 1.0;
+        N_world     = normalize(T * ntex.x + B * ntex.y + N * ntex.z);
+    }
+    bool frontFace = dot(ray_dir, Ng) < 0.0f;
+    if (!frontFace) Ng = -Ng;
+    hit.front = frontFace;
+    if (dot(N_world, Ng) < 0.0f) { N_world = -N_world; T = -T; B = -B; }
+    hit.n  = N_world;
+    hit.gn = Ng;
+    hit.t  = T;
+    hit.b  = B;
+
+    float3 P  = ori.xyz + t * ray_dir;
+    float3 tp = wf_throughput[idx].xyz;
+
+    // Restore RNG
+    RNG rng;
+    rng.state = wf_rng_state[idx];
+
+    // Emission
+    float4 emit_tex = sample_tex(mat.emissive_tex_index, hit.uv, float4(1,1,1,1));
+    float3 Le       = mat.emission_color.rgb * emit_tex.rgb * mat.emission_luminance;
+    wf_radiance[idx] = wf_radiance[idx] + float4(tp * Le, 0.0f);
+
+    // Build OpenPBR resolved inputs
+    OpenPBR_ResolvedInputs inp = material_to_openpbr(mat, hit.uv, hit.n, hit.t, hit.b);
+
+    // --- Next-event estimation (direct light / shadow ray) ---
+    if (push.directional_light_enabled != 0u) {
+        float3 sun_dir = normalize(float3(push.sun_dir_x, push.sun_dir_y, push.sun_dir_z));
+        float  NdotL   = dot(hit.n, sun_dir);
+        if (NdotL > 0.0f) {
+            float3 offset_P = P + hit.gn * T_MIN;
+            if (!is_occluded(offset_P, sun_dir, T_MAX)) {
+                // TODO: evaluate OpenPBR BSDF for direct light contribution
+                // For now use a simple Lambertian approximation
+                float3 direct = tp * inp.base_color * NdotL * sun_color * push.sun_intensity;
+                wf_radiance[idx] = wf_radiance[idx] + float4(direct, 0.0f);
+            }
+        }
+    }
+
+    // --- BSDF importance sampling for next bounce ---
+    // TODO: replace with proper OpenPBR BSDF sampling (openpbr_sample).
+    // Placeholder: cosine-weighted hemisphere for diffuse, with Russian roulette.
+    float3 rand3 = rng.next3();
+
+    // Russian roulette after bounce 2
+    float bounce = wf_ray_dir[idx].w;
+    if (bounce >= 2.0f) {
+        float p_survive = min(max(tp.x, max(tp.y, tp.z)), 0.95f);
+        if (rng.nextFloat() > p_survive) {
+            wf_ray_origin[idx] = float4(P, 0.0f); // terminate
+            wf_rng_state[idx]  = rng.state;
+            return;
+        }
+        tp /= p_survive;
+    }
+
+    // Cosine-weighted hemisphere sample in local TBN
+    float phi       = 2.0f * PI * rand3.x;
+    float cos_theta = sqrt(rand3.y);
+    float sin_theta = sqrt(1.0f - rand3.y);
+    float3 local_dir = float3(cos(phi)*sin_theta, sin(phi)*sin_theta, cos_theta);
+    float3 new_dir   = normalize(hit.t * local_dir.x + hit.b * local_dir.y + hit.n * local_dir.z);
+
+    // Update throughput: BSDF * cos / pdf  ≈  albedo for Lambertian
+    tp *= inp.base_color;
+
+    float3 new_origin = P + hit.gn * T_MIN;
+    wf_ray_origin[idx]  = float4(new_origin, 1.0f);
+    wf_ray_dir[idx]     = float4(new_dir, bounce + 1.0f);
+    wf_throughput[idx]   = float4(tp, 0.0f);
+    wf_rng_state[idx]    = rng.state;
+}
+
+// Stage 23: Accumulate — progressive blend into accum_image, tonemap → output.
+void wf_accumulate(uint2 pixel, uint2 dims) {
+    uint idx = pixelIndex(pixel, dims);
+    float3 sample_radiance = wf_radiance[idx].xyz;
+
+    // Progressive accumulation
+    float  w       = 1.0f / float(push.frame + 1u);
+    float3 prev    = accum_image[pixel].xyz;
+    float3 blended = lerp(prev, sample_radiance, w);
+    accum_image[pixel] = float4(blended, 1.0f);
+
+    float3 display = blended;
+
+    // Exposure + Reinhard tonemap
+    if (push.enable_tonemapping != 0u) {
+        display *= exp2(push.exposure_bias);
+        display  = display / (1.0f + display);
+    }
+
+    output_image[pixel] = float4(display, 1.0f);
+}
+
+// Entry points ***************************************************************
+
 [shader("compute")]
 [numthreads(16, 16, 1)]
 void main(uint3 dispatch_id: SV_DispatchThreadID) {
@@ -439,9 +667,9 @@ void main(uint3 dispatch_id: SV_DispatchThreadID) {
         return;
     }
 
-    // Wavefront mode only writes in stage 2.
-    if (push.stage != 2) return;
-
-    float3 display = float3(1.0f, pixel / dims);
-    output_image[pixel] = float4(display, 1.f);
+    // Wavefront stages (dispatched per-bounce from CPU)
+    if (push.stage == 20) { wf_generate(pixel, dims);    return; }
+    if (push.stage == 21) { wf_extend(pixel, dims);      return; }
+    if (push.stage == 22) { wf_shade(pixel, dims);       return; }
+    if (push.stage == 23) { wf_accumulate(pixel, dims);  return; }
 }
