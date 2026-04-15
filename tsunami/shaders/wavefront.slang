@@ -574,31 +574,42 @@ void wf_shade(uint2 pixel, uint2 dims) {
     float3 Le       = mat.emission_color.rgb * emit_tex.rgb * mat.emission_luminance;
     wf_radiance[idx] = wf_radiance[idx] + float4(tp * Le, 0.0f);
 
-    // Build OpenPBR resolved inputs
-    OpenPBR_ResolvedInputs inp = material_to_openpbr(mat, hit.uv, hit.n, hit.t, hit.b);
+    // --- OpenPBR BSDF setup ---
+    float3 view_dir = -ray_dir;
+    // For transmissive/partially-opaque materials, preserve side info so
+    // OpenPBR can swap IORs correctly on back-face hits.
+    float3 openpbr_normal = hit.n;
+    if (mat.transmission_weight > 0.0f || mat.geometry_opacity < 0.999f)
+        openpbr_normal = hit.front ? hit.n : -hit.n;
+    OpenPBR_ResolvedInputs inp = material_to_openpbr(mat, hit.uv, openpbr_normal, hit.t, hit.b);
+
+    OpenPBR_PreparedBsdf prepared = openpbr_prepare_bsdf_and_volume(
+        inp, tp,
+        OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor,
+        view_dir);
 
     // --- Next-event estimation (direct light / shadow ray) ---
     if (push.directional_light_enabled != 0u) {
-        float3 sun_dir = normalize(float3(push.sun_dir_x, push.sun_dir_y, push.sun_dir_z));
-        float  NdotL   = dot(hit.n, sun_dir);
-        if (NdotL > 0.0f) {
-            float3 offset_P = P + hit.gn * T_MIN;
-            if (!is_occluded(offset_P, sun_dir, T_MAX)) {
-                // TODO: evaluate OpenPBR BSDF for direct light contribution
-                // For now use a simple Lambertian approximation
-                float3 direct = tp * inp.base_color * NdotL * sun_color * push.sun_intensity;
-                wf_radiance[idx] = wf_radiance[idx] + float4(direct, 0.0f);
-            }
+        float3 sun_dir       = normalize(float3(push.sun_dir_x, push.sun_dir_y, push.sun_dir_z));
+        float  sun_intensity = push.sun_intensity;
+
+        bool sun_front = dot(hit.n,  sun_dir) > 0.0f;
+        bool sun_back  = dot(hit.n, -sun_dir) > 0.0f && inp.transmission_weight > 0.0f;
+
+        if (sun_front && !is_occluded(P + hit.gn * T_MIN, sun_dir, T_MAX)) {
+            float3 f = openpbr_get_sum_of_diffuse_specular(openpbr_eval(prepared, sun_dir));
+            wf_radiance[idx] = wf_radiance[idx] + float4(tp * f * sun_color * sun_intensity, 0.0f);
+        }
+        if (sun_back && !is_occluded(P - hit.gn * T_MIN, -sun_dir, T_MAX)) {
+            float3 f = openpbr_get_sum_of_diffuse_specular(openpbr_eval(prepared, -sun_dir));
+            wf_radiance[idx] = wf_radiance[idx] + float4(tp * f * sun_color * sun_intensity, 0.0f);
         }
     }
 
     // --- BSDF importance sampling for next bounce ---
-    // TODO: replace with proper OpenPBR BSDF sampling (openpbr_sample).
-    // Placeholder: cosine-weighted hemisphere for diffuse, with Russian roulette.
-    float3 rand3 = rng.next3();
+    float bounce = wf_ray_dir[idx].w;
 
     // Russian roulette after bounce 2
-    float bounce = wf_ray_dir[idx].w;
     if (bounce >= 2.0f) {
         float p_survive = min(max(tp.x, max(tp.y, tp.z)), 0.95f);
         if (rng.nextFloat() > p_survive) {
@@ -609,21 +620,30 @@ void wf_shade(uint2 pixel, uint2 dims) {
         tp /= p_survive;
     }
 
-    // Cosine-weighted hemisphere sample in local TBN
-    float phi       = 2.0f * PI * rand3.x;
-    float cos_theta = sqrt(rand3.y);
-    float sin_theta = sqrt(1.0f - rand3.y);
-    float3 local_dir = float3(cos(phi)*sin_theta, sin(phi)*sin_theta, cos_theta);
-    float3 new_dir   = normalize(hit.t * local_dir.x + hit.b * local_dir.y + hit.n * local_dir.z);
+    float3                  new_dir;
+    OpenPBR_DiffuseSpecular weight;
+    float                   pdf;
+    OpenPBR_BsdfLobeType    sampled_type;
+    openpbr_sample(prepared, rng.next3(), new_dir, weight, pdf, sampled_type);
 
-    // Update throughput: BSDF * cos / pdf  ≈  albedo for Lambertian
-    tp *= inp.base_color;
+    if (pdf <= 0.0f) {
+        wf_ray_origin[idx] = float4(P, 0.0f); // terminate
+        wf_rng_state[idx]  = rng.state;
+        return;
+    }
 
-    float3 new_origin = P + hit.gn * T_MIN;
+    // weight = BSDF × cosine / pdf — standard MC estimator
+    tp *= openpbr_get_sum_of_diffuse_specular(weight);
+
+    // Adaptive ray epsilon to reduce self-intersection on large scenes
+    float  ray_eps  = max(T_MIN, t * 1.0e-4f);
+    float3 offset_n = dot(new_dir, hit.gn) >= 0.0f ? hit.gn : -hit.gn;
+    float3 new_origin = P + offset_n * ray_eps;
+
     wf_ray_origin[idx]  = float4(new_origin, 1.0f);
     wf_ray_dir[idx]     = float4(new_dir, bounce + 1.0f);
-    wf_throughput[idx]   = float4(tp, 0.0f);
-    wf_rng_state[idx]    = rng.state;
+    wf_throughput[idx]  = float4(tp, 0.0f);
+    wf_rng_state[idx]   = rng.state;
 }
 
 // Stage 23: Accumulate — progressive blend into accum_image, tonemap → output.
