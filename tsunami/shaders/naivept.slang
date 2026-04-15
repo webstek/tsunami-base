@@ -327,7 +327,7 @@ bool intersectScene(Ray ray, out Hit hit, out GPUMaterial mat) {
     rd.TMin      = T_MIN;
     rd.TMax      = T_MAX;
 
-    RayQuery<RAY_FLAG_NONE> q;
+    RayQuery<RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
     q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFF, rd);
 
     while (q.Proceed()) {

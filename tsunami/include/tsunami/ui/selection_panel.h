@@ -22,6 +22,7 @@ enum class RenderDebugViewMode : int {
 	ObjectIds = 1,
 	HiPRVis   = 2,
 	Naive     = 3,
+  Wavefront = 4,
 };
 
 struct ObjectIdEntry {

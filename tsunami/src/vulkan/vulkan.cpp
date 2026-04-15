@@ -172,9 +172,9 @@ struct RenderTargetContext {
 
 struct ComputePipelineContext {
 	VkPipelineLayout          pipeline_layout = VK_NULL_HANDLE;
-	std::array<VkPipeline, 4> pipelines{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-	                                    VK_NULL_HANDLE};
-	std::array<bool, 4>       compiled{false, false, false, false};
+	std::array<VkPipeline, 5> pipelines{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+	                                    VK_NULL_HANDLE, VK_NULL_HANDLE};
+	std::array<bool, 5>       compiled{false, false, false, false, false};
 } compute_ctx{};
 
 struct CommandContext {
@@ -1463,15 +1463,18 @@ static size_t render_mode_index(ui::RenderDebugViewMode mode) {
 			return 2;
 		case ui::RenderDebugViewMode::ObjectIds:
 			return 3;
+    case ui::RenderDebugViewMode::Wavefront:
+      return 4;
 	}
 	return 0;
 }
 
-static constexpr std::array<ui::RenderDebugViewMode, 4> kRenderModes = {
+static constexpr std::array<ui::RenderDebugViewMode, 5> kRenderModes = {
     ui::RenderDebugViewMode::HiPR,
     ui::RenderDebugViewMode::Naive,
     ui::RenderDebugViewMode::HiPRVis,
     ui::RenderDebugViewMode::ObjectIds,
+    ui::RenderDebugViewMode::Wavefront,
 };
 
 static const char* render_mode_shader_filename(ui::RenderDebugViewMode mode) {
@@ -1484,6 +1487,8 @@ static const char* render_mode_shader_filename(ui::RenderDebugViewMode mode) {
 			return "hiprvis.slang";
 		case ui::RenderDebugViewMode::ObjectIds:
 			return "objectid.slang";
+    case ui::RenderDebugViewMode::Wavefront:
+      return "wavefront.slang";
 	}
 	return "hipr.slang";
 }
@@ -1498,6 +1503,8 @@ static const char* render_mode_label(ui::RenderDebugViewMode mode) {
 			return "HiPRVis";
 		case ui::RenderDebugViewMode::ObjectIds:
 			return "ObjectID";
+    case ui::RenderDebugViewMode::Wavefront:
+      return "Wavefront";
 	}
 	return "HiPR";
 }

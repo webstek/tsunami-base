@@ -95,19 +95,19 @@ if exist "%SLANG_DIR%\include\slang.h" (
 )
 echo.
 
-:: === Step 3: Git cppformat hook ===
-echo [3/4] Installing git hooks...
-python3 scripts\install_cppformat.py
-if errorlevel 1 (
-    python scripts\install_cppformat.py
-    if errorlevel 1 (
-        echo ERROR: cppformat installation failed -- is Python installed and scripts\install_cppformat.py present?
-        pause
-        exit /b 1
-    )
-)
-echo       OK: cppformat ready
-echo.
+@REM :: === Step 3: Git cppformat hook ===
+@REM echo [3/4] Installing git hooks...
+@REM python3 scripts\install_cppformat.py
+@REM if errorlevel 1 (
+@REM     python scripts\install_cppformat.py
+@REM     if errorlevel 1 (
+@REM         echo ERROR: cppformat installation failed -- is Python installed and scripts\install_cppformat.py present?
+@REM         pause
+@REM         exit /b 1
+@REM     )
+@REM )
+@REM echo       OK: cppformat ready
+@REM echo.
 
 :: === Step 4: CMake ===
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
