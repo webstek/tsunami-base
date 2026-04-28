@@ -78,7 +78,7 @@ if exist "%SLANG_DIR%\include\slang.h" (
     set "SLANG_URL=https://github.com/shader-slang/slang/releases/download/v%SLANG_VERSION%/slang-%SLANG_VERSION%-windows-x86_64.zip"
     echo       Downloading from GitHub releases...
     if not exist "%SLANG_DIR%" mkdir "%SLANG_DIR%"
-    curl -L -o "%SLANG_DIR%\slang.zip" "!SLANG_URL!"
+    curl.exe --ssl-no-revoke -L -o "%SLANG_DIR%\slang.zip" "!SLANG_URL!"
     if errorlevel 1 (
         echo ERROR: Download failed
         pause

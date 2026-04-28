@@ -123,6 +123,17 @@ struct WavefrontContext {
 	VmaAllocation rng_alloc        = VK_NULL_HANDLE;
 	VkBuffer      hit_buf          = VK_NULL_HANDLE;
 	VmaAllocation hit_alloc        = VK_NULL_HANDLE;
+
+	//compaction buffers
+	VkBuffer active_indices_buf = VK_NULL_HANDLE; //binding 25
+	VmaAllocation active_indices_alloc = VK_NULL_HANDLE;
+
+	VkBuffer active_count_buf = VK_NULL_HANDLE; //binding 26
+	VmaAllocation active_count_alloc = VK_NULL_HANDLE;
+
+	VkBuffer indirect_buf = VK_NULL_HANDLE; //binding 27
+	VmaAllocation indirect_alloc = VK_NULL_HANDLE;
+
 	uint32_t      pixel_count      = 0;
 } wavefront_ctx;
 
@@ -140,6 +151,12 @@ static void destroy_wavefront_buffers(VmaAllocator alloc) {
 	destroy(wavefront_ctx.radiance_buf, wavefront_ctx.radiance_alloc);
 	destroy(wavefront_ctx.rng_buf, wavefront_ctx.rng_alloc);
 	destroy(wavefront_ctx.hit_buf, wavefront_ctx.hit_alloc);
+
+	//destroying compaction buffers
+	destroy(wavefront_ctx.active_indices_buf, wavefront_ctx.active_indices_alloc);
+	destroy(wavefront_ctx.active_count_buf, wavefront_ctx.active_count_alloc);
+	destroy(wavefront_ctx.indirect_buf, wavefront_ctx.indirect_alloc);
+
 	wavefront_ctx.pixel_count = 0;
 }
 
@@ -157,6 +174,20 @@ static VkBuffer create_wavefront_gpu_buffer(VmaAllocator alloc, VkDeviceSize sz,
 	return buf;
 }
 
+static VkBuffer create_wavefront_indirect_buffer(VmaAllocator alloc, VmaAllocation& out) {
+	VkBufferCreateInfo bi{};
+	bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bi.size  = sizeof(uint32_t) * 3;        // VkDispatchIndirectCommand: x, y, z
+	bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+	           VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	VmaAllocationCreateInfo ai{};
+	ai.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+	VkBuffer buf;
+	if (vmaCreateBuffer(alloc, &bi, &ai, &buf, &out, nullptr) != VK_SUCCESS)
+		throw std::runtime_error("failed to create wavefront indirect buffer");
+	return buf;
+}
+
 static void create_wavefront_buffers(VmaAllocator alloc, uint32_t width, uint32_t height) {
 	destroy_wavefront_buffers(alloc);
 	const uint32_t     pixel_count = width * height;
@@ -170,6 +201,29 @@ static void create_wavefront_buffers(VmaAllocator alloc, uint32_t width, uint32_
 	wavefront_ctx.radiance_buf   = create_wavefront_gpu_buffer(alloc, f4_size, wavefront_ctx.radiance_alloc);
 	wavefront_ctx.rng_buf        = create_wavefront_gpu_buffer(alloc, u1_size, wavefront_ctx.rng_alloc);
 	wavefront_ctx.hit_buf        = create_wavefront_gpu_buffer(alloc, hit_size, wavefront_ctx.hit_alloc);
+
+	// COMPACTION BUFFERS
+	// active_indices: one uint per pixel — worst case all rays active
+	wavefront_ctx.active_indices_buf =
+	    create_wavefront_gpu_buffer(alloc, u1_size, wavefront_ctx.active_indices_alloc);
+
+	// active_count: two uints — [0]=current count, [1]=next count (ping-pong)
+	VkBufferCreateInfo bi{};
+	bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bi.size  = sizeof(uint32_t) * 2;
+	bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+	           VK_BUFFER_USAGE_TRANSFER_DST_BIT;        // ← needed for vkCmdFillBuffer
+	VmaAllocationCreateInfo ai{};
+	ai.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+	if (vmaCreateBuffer(alloc, &bi, &ai, &wavefront_ctx.active_count_buf,
+	                    &wavefront_ctx.active_count_alloc, nullptr) != VK_SUCCESS)
+		throw std::runtime_error("failed to create active count buffer");
+
+
+	// indirect: three uints for VkDispatchIndirectCommand
+	wavefront_ctx.indirect_buf =
+	    create_wavefront_indirect_buffer(alloc, wavefront_ctx.indirect_alloc);
+
 	wavefront_ctx.pixel_count    = pixel_count;
 	std::cout << "[INFO] Wavefront buffers: " << width << "x" << height
 	          << " (" << pixel_count << " pixels)\n";
@@ -182,8 +236,13 @@ static void write_wavefront_descriptors(VkDevice dev, VkDescriptorSet set) {
 	VkDescriptorBufferInfo rad{wavefront_ctx.radiance_buf, 0, VK_WHOLE_SIZE};
 	VkDescriptorBufferInfo rng{wavefront_ctx.rng_buf, 0, VK_WHOLE_SIZE};
 	VkDescriptorBufferInfo hit{wavefront_ctx.hit_buf, 0, VK_WHOLE_SIZE};
-	VkWriteDescriptorSet writes[6]{};
-	for (int i = 0; i < 6; ++i) {
+
+	VkDescriptorBufferInfo act_idx{wavefront_ctx.active_indices_buf, 0, VK_WHOLE_SIZE};
+	VkDescriptorBufferInfo act_cnt{wavefront_ctx.active_count_buf, 0, VK_WHOLE_SIZE};
+	VkDescriptorBufferInfo indir{wavefront_ctx.indirect_buf, 0, VK_WHOLE_SIZE};
+
+	VkWriteDescriptorSet writes[9]{};
+	for (int i = 0; i < 9; ++i) {
 		writes[i].sType          = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[i].dstSet         = set;
 		writes[i].dstArrayElement = 0;
@@ -196,7 +255,10 @@ static void write_wavefront_descriptors(VkDevice dev, VkDescriptorSet set) {
 	writes[3].dstBinding = 22; writes[3].pBufferInfo = &rad;
 	writes[4].dstBinding = 23; writes[4].pBufferInfo = &rng;
 	writes[5].dstBinding = 24; writes[5].pBufferInfo = &hit;
-	vkUpdateDescriptorSets(dev, 6, writes, 0, nullptr);
+    writes[6].dstBinding = 25; writes[6].pBufferInfo = &act_idx;
+    writes[7].dstBinding = 26; writes[7].pBufferInfo = &act_cnt;
+    writes[8].dstBinding = 27; writes[8].pBufferInfo = &indir;
+    vkUpdateDescriptorSets(dev, 9, writes, 0, nullptr);
 }
 
 #include "tsunami/audio/microphone_input.h"
@@ -262,6 +324,7 @@ struct RenderTargetContext {
 
 struct ComputePipelineContext {
 	VkPipelineLayout          pipeline_layout = VK_NULL_HANDLE;
+	VkPipeline                wf_1d_pipeline  = VK_NULL_HANDLE;
 	std::array<VkPipeline, 5> pipelines{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
 	                                    VK_NULL_HANDLE, VK_NULL_HANDLE};
 	std::array<bool, 5>       compiled{false, false, false, false, false};
@@ -294,8 +357,12 @@ struct PathTracerPushConstants {
 	int32_t   debug_view_mode     = static_cast<int32_t>(ui::RenderDebugViewMode::HiPR);
 	uint32_t  stage               = 0;        // 0 = visibility pass, 1 = path trace selected object
 	uint32_t  spp                 = 1;
+	uint32_t  sampleIndex		  = 0;
 	uint32_t  max_bounces         = 8;
-	glm::vec4 outline_color       = glm::vec4(1.0f, 0.65f, 0.15f, 1.0f);
+	uint32_t  _pad0               = 0;        // 3 padding fields
+	uint32_t  _pad1               = 0;        // to realign outline_color
+	uint32_t  _pad2               = 0;        // back to offset 48
+	alignas(16) glm::vec4 outline_color = glm::vec4(1.0f, 0.65f, 0.15f, 1.0f);
 	uint32_t  enable_tonemapping  = 1;
 	float     exposure_bias       = 2.0f;
 	uint32_t  hipr_object_count   = 0;
@@ -317,7 +384,7 @@ struct PathTracerPushConstants {
 	float     sun_intensity             = 10.0f;
 };
 
-static_assert(sizeof(PathTracerPushConstants) == 124);
+static_assert(sizeof(PathTracerPushConstants) == 144);
 
 struct FrameTimingHistory {
 	static constexpr size_t kSampleWindow = 120;
@@ -1662,6 +1729,51 @@ static bool create_pipeline_for_mode(ui::RenderDebugViewMode mode, VkPipeline& o
 	return true;
 }
 
+static bool create_wavefront_1d_pipeline() {
+	std::vector<uint32_t> spirv;
+	const std::string     shader_path =
+	    std::string(SHADERS_DIR) + "/wavefront.slang";        // same file as wavefront mode
+	try {
+		spirv = compile_slang_shader(shader_path, "main_1d", {VENDORS_DIR});
+	} catch (const std::exception& e) {
+		std::cerr << "[PIPELINE] wavefront_1d compile failed: " << e.what() << "\n";
+		return false;
+	}
+
+	VkShaderModuleCreateInfo mci{};
+	mci.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	mci.codeSize = spirv.size() * sizeof(uint32_t);
+	mci.pCode    = spirv.data();
+
+	VkShaderModule shader_module = VK_NULL_HANDLE;
+	if (vkCreateShaderModule(vulkan_ctx.device, &mci, nullptr, &shader_module) != VK_SUCCESS) {
+		std::cerr << "[PIPELINE] wavefront_1d vkCreateShaderModule failed\n";
+		return false;
+	}
+
+	VkPipelineShaderStageCreateInfo stage{};
+	stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+	stage.module = shader_module;
+	stage.pName  = "main";        // ← different entry point
+
+	VkComputePipelineCreateInfo pci{};
+	pci.sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pci.stage  = stage;
+	pci.layout = compute_ctx.pipeline_layout;
+
+	if (vkCreateComputePipelines(vulkan_ctx.device, VK_NULL_HANDLE, 1, &pci, nullptr,
+	                             &compute_ctx.wf_1d_pipeline) != VK_SUCCESS) {
+		vkDestroyShaderModule(vulkan_ctx.device, shader_module, nullptr);
+		std::cerr << "[PIPELINE] wavefront_1d vkCreateComputePipelines failed\n";
+		return false;
+	}
+
+	vkDestroyShaderModule(vulkan_ctx.device, shader_module, nullptr);
+	std::cout << "[PIPELINE] Built wavefront_1d\n";
+	return true;
+}
+
 static bool ensure_pipeline_for_mode(ui::RenderDebugViewMode mode) {
 	const size_t index = render_mode_index(mode);
 	if (compute_ctx.compiled[index] && compute_ctx.pipelines[index] != VK_NULL_HANDLE) {
@@ -1687,6 +1799,10 @@ static bool build_all_mode_pipelines() {
 			return false;
 		}
 	}
+
+	if (!create_wavefront_1d_pipeline())
+		return false;
+
 	return true;
 }
 
@@ -1703,9 +1819,21 @@ static bool rebuild_pipeline(ui::RenderDebugViewMode mode) {
 	if (compute_ctx.pipelines[index] != VK_NULL_HANDLE) {
 		vkDestroyPipeline(vulkan_ctx.device, compute_ctx.pipelines[index], nullptr);
 	}
+
+	if (compute_ctx.wf_1d_pipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vulkan_ctx.device, compute_ctx.wf_1d_pipeline, nullptr);
+		compute_ctx.wf_1d_pipeline = VK_NULL_HANDLE;
+	}
+
 	compute_ctx.pipelines[index] = new_pipeline;
 	compute_ctx.compiled[index]  = true;
 
+	if (mode == ui::RenderDebugViewMode::Wavefront) {
+		if (!create_wavefront_1d_pipeline()) {
+			std::cerr << "[SHADER RELOAD] wavefront_1d rebuild failed\n";
+			return false;
+		}
+	}
 	std::cout << "[SHADER RELOAD] Rebuilt " << render_mode_label(mode) << " ("
 	          << static_cast<unsigned long long>(shader_size) << " bytes SPIR-V)\n";
 	return true;
@@ -2361,6 +2489,10 @@ Runtime::Runtime(const std::string& scene_argument) {
 		    make_binding(22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
 		    make_binding(23, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
 		    make_binding(24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+
+			make_binding(25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),        // active_indices
+		    make_binding(26, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),        // active_count
+		    make_binding(27, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),        // indirect
 		};
 		if (as_ctx.tlas != VK_NULL_HANDLE)
 			bindings.push_back(make_binding(5, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR));
@@ -2376,7 +2508,7 @@ Runtime::Runtime(const std::string& scene_argument) {
 	{
 		std::vector<VkDescriptorPoolSize> ps = {
 		    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
-		    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
+		    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 20},
 		    {VK_DESCRIPTOR_TYPE_SAMPLER, 2},
 		    {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * NUM_LUTS + MAX_MATERIAL_TEXTURES},
 		};
@@ -2708,6 +2840,11 @@ Runtime::~Runtime() {
 	if (compute_ctx.pipeline_layout != VK_NULL_HANDLE) {
 		vkDestroyPipelineLayout(vulkan_ctx.device, compute_ctx.pipeline_layout, nullptr);
 		compute_ctx.pipeline_layout = VK_NULL_HANDLE;
+	}
+
+	if (compute_ctx.wf_1d_pipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vulkan_ctx.device, compute_ctx.wf_1d_pipeline, nullptr);
+		compute_ctx.wf_1d_pipeline = VK_NULL_HANDLE;
 	}
 
 	for (VkImageView& view : render_target_ctx.mat_views) {
@@ -3723,26 +3860,37 @@ void Runtime::MainLoop() {
 
 		// ── Wavefront multi-kernel dispatch ──────────────────────────────────
 		if (wavefront_mode) {
+
+			VkPipeline wf_2d = compute_ctx.pipelines[render_mode_index(ui::RenderDebugViewMode::Wavefront)];
+
 			VkMemoryBarrier wf_barrier{};
 			wf_barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 			wf_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 			wf_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
-			// Stage 20: generate primary rays → ray buffers, init throughput/radiance/rng
-			pc.stage = 20;
-			pc.frame = frame_number;
-			vkCmdPushConstants(cmd, compute_ctx.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-			                   sizeof(pc), &pc);
-			vkCmdDispatch(cmd, dispatch_w, dispatch_h, 1);
+			VkMemoryBarrier indirect_barrier{};
+			indirect_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			indirect_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			indirect_barrier.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
 
-			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wf_barrier, 0,
-			                     nullptr, 0, nullptr);
+			const uint32_t pixel_count = swapchain_ctx.extent.width * swapchain_ctx.extent.height;
+			const uint32_t full_1d_groups = (pixel_count + 63u) / 64u;
 
-			// Bounce loop: extend (intersect) → shade (material eval + NEE shadow + bounce gen)
-			for (uint32_t bounce = 0; bounce < pc.max_bounces; ++bounce) {
-				// Stage 21: extend — trace rays, write hit data
-				pc.stage = 21;
+			for (uint32_t s = 0; s < pc.spp; s++) 
+			{
+				pc.sampleIndex = s;
+
+				// Clear both active count slots before generate
+				vkCmdFillBuffer(cmd, wavefront_ctx.active_count_buf, 0, sizeof(uint32_t) * 2, 0u);
+				VkMemoryBarrier fill_barrier{};
+				fill_barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				fill_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				fill_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+				vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fill_barrier, 0, nullptr, 0, nullptr);
+
+				// Stage 20: generate primary rays → ray buffers, init throughput/radiance/rng
+				pc.stage = 20;
+				pc.frame = frame_number;
 				vkCmdPushConstants(cmd, compute_ctx.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
 				                   sizeof(pc), &pc);
 				vkCmdDispatch(cmd, dispatch_w, dispatch_h, 1);
@@ -3751,23 +3899,76 @@ void Runtime::MainLoop() {
 				                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wf_barrier, 0,
 				                     nullptr, 0, nullptr);
 
-				// Stage 22: shade — eval material, trace shadow rays (NEE), sample BSDF,
-				//           update throughput & radiance, write next-bounce ray
-				pc.stage = 22;
-				vkCmdPushConstants(cmd, compute_ctx.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-				                   sizeof(pc), &pc);
+				// Bounce loop: extend (intersect) → shade (material eval + NEE shadow + bounce gen)
+				for (uint32_t bounce = 0; bounce < pc.max_bounces; ++bounce) {
+					
+					//switch to 1D pipeline
+					vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_ctx.wf_1d_pipeline);
+					
+					// Stage 21: extend — trace rays, write hit data
+					pc.stage = 21;
+					vkCmdPushConstants(cmd, compute_ctx.pipeline_layout,
+					                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+
+					if (bounce == 0)
+						vkCmdDispatch(cmd, full_1d_groups, 1, 1);
+
+					else
+						vkCmdDispatchIndirect(cmd, wavefront_ctx.indirect_buf, 0);
+
+					vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wf_barrier, 0,
+					                     nullptr, 0, nullptr);
+
+					// Stage 22: shade — eval material, trace shadow rays (NEE), sample BSDF,
+					//           update throughput & radiance, write next-bounce ray
+					pc.stage = 22;
+					vkCmdPushConstants(cmd, compute_ctx.pipeline_layout,
+					                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+					
+					if (bounce == 0)
+						vkCmdDispatch(cmd, full_1d_groups, 1, 1);
+					else
+						vkCmdDispatchIndirect(cmd, wavefront_ctx.indirect_buf, 0);
+
+					vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wf_barrier, 0,
+					                     nullptr, 0, nullptr);
+
+				    // Stage 24: compact — rebuild active list for next bounce
+					pc.stage = 24;
+					vkCmdPushConstants(cmd, compute_ctx.pipeline_layout,
+					                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+					if (bounce == 0)
+						vkCmdDispatch(cmd, full_1d_groups, 1, 1);
+					else
+						vkCmdDispatchIndirect(cmd, wavefront_ctx.indirect_buf, 0);
+					vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wf_barrier, 0,
+					                     nullptr, 0, nullptr);
+
+					// Stage 25: swap counts + write indirect args for next bounce
+					pc.stage = 25;
+					vkCmdPushConstants(cmd, compute_ctx.pipeline_layout,
+					                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+					vkCmdDispatch(cmd, 1, 1, 1);
+					vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1,
+					                     &indirect_barrier, 0, nullptr, 0, nullptr);
+
+				}
+
+				// switch back to 2d pipeline
+				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wf_2d);
+
+				// Stage 23: accumulate — blend radiance into accum_image, tonemap → output_image
+				pc.stage = 23;
+
+				vkCmdPushConstants(cmd, compute_ctx.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 				vkCmdDispatch(cmd, dispatch_w, dispatch_h, 1);
 
-				vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wf_barrier, 0,
-				                     nullptr, 0, nullptr);
 			}
 
-			// Stage 23: accumulate — blend radiance into accum_image, tonemap → output_image
-			pc.stage = 23;
-			vkCmdPushConstants(cmd, compute_ctx.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-			                   sizeof(pc), &pc);
-			vkCmdDispatch(cmd, dispatch_w, dispatch_h, 1);
 		}
 
 		// Make compute writes visible to transfer

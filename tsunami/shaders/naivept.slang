@@ -30,7 +30,11 @@ struct PushConstants {
     int    debug_view_mode;
     uint   stage;   // 0 = visibility pass, 1 = path trace selected object
     uint   spp;
-    uint   max_bounces;
+    uint sampleIndex;
+    uint max_bounces;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
     float4 outline_color;
     uint   enable_tonemapping;
     float  exposure_bias;

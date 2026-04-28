@@ -55,6 +55,9 @@ float4 openpbr_sample_3d_impl(int lut_id, float3 uvw) {
 [[vk::binding(22, 0)]] RWStructuredBuffer<float4> wf_radiance;
 [[vk::binding(23, 0)]] RWStructuredBuffer<uint>   wf_rng_state;
 [[vk::binding(24, 0)]] RWStructuredBuffer<float4> wf_hit_data;
+[[vk::binding(25, 0)]] RWStructuredBuffer<uint>   wf_active_indices;
+[[vk::binding(26, 0)]] RWStructuredBuffer<uint>   wf_active_count;
+[[vk::binding(27, 0)]] RWStructuredBuffer<uint>   wf_indirect_args;
 struct PushConstants {
     uint frame;
     uint material_count;
@@ -63,7 +66,11 @@ struct PushConstants {
     int debug_view_mode;
     uint stage; // 0 = visibility pass, 1 = path trace selected object
     uint spp;
+    uint sampleIndex;
     uint max_bounces;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
     float4 outline_color;
     uint enable_tonemapping;
     float exposure_bias;
@@ -183,6 +190,28 @@ struct Hit {
     int instanceID;
     int primID;
 };
+
+// ─── Halton low-discrepancy jitter ──── //
+float halton2(uint n) { return float(reversebits(n)) * (1.f / 4294967296.f); }
+
+float halton3(uint n) {
+    float f = 1.f, r = 0.f;
+    while (n > 0u) { f /= 3.f; r += f * float(n % 3u); n /= 3u; }
+    return r;
+}
+
+// Returns a jittered pixel offset in [0,1)^2.
+// sample_index should be frame * SPP + spp_i so consecutive frames extend the
+// sequence rather than restarting it, giving full low-discrepancy coverage over time.
+// The per-pixel Cranley-Patterson offset decorrelates neighbouring pixels so they
+// don't all sample the same directions simultaneously.
+float2 haltonJitter(uint sample_index, uint2 pixel) {
+    float ox = frac(float(pixel.x * 0x9E3779B9u) * (1.f / 4294967296.f));
+    float oy = frac(float(pixel.y * 0x6C62272Eu) * (1.f / 4294967296.f));
+    return float2(frac(halton2(sample_index) + ox),
+                  frac(halton3(sample_index) + oy));
+}
+
 struct RNG {
     uint state;
     static RNG make(uint2 pixel, uint frame) {
@@ -443,19 +472,34 @@ uint pixelIndex(uint2 pixel, uint2 dims) { return pixel.y * dims.x + pixel.x; }
 // Stage 20: Generate primary rays, initialise per-pixel state.
 void wf_generate(uint2 pixel, uint2 dims) {
     uint idx = pixelIndex(pixel, dims);
-    RNG rng = RNG::make(pixel, push.frame);
-    Ray ray = makeRay(pixel, dims, float2(rng.nextFloat(), rng.nextFloat()));
+
+    uint seed = push.frame * push.spp + push.sampleIndex;
+    RNG rng = RNG::make(pixel, seed);
+
+    float2 jitter = haltonJitter(seed, pixel);
+    Ray ray = makeRay(pixel, dims, jitter);
+    //Ray ray = makeRay(pixel, dims, float2(rng.nextFloat(), rng.nextFloat()));
 
     wf_ray_origin[idx]  = float4(ray.o, 1.0f);           // w=1 → active
     wf_ray_dir[idx]     = float4(ray.u, 0.0f);            // w=bounce 0
     wf_throughput[idx]   = float4(1.0f, 1.0f, 1.0f, 0.0f); // unit throughput
     wf_radiance[idx]     = float4(0.0f, 0.0f, 0.0f, 0.0f); // zero radiance
     wf_rng_state[idx]    = rng.state;
+
+    uint slot;
+    InterlockedAdd(wf_active_count[0], 1u, slot);
+    wf_active_indices[slot] = idx;
 }
 
 // Stage 21: Extend — trace active rays, write hit data.
-void wf_extend(uint2 pixel, uint2 dims) {
-    uint idx = pixelIndex(pixel, dims);
+void wf_extend(uint thread_id, uint2 dims) {
+    if (thread_id >= wf_active_count[0])
+        return;
+
+    uint idx = wf_active_indices[thread_id];
+    
+    
+    //uint idx = pixelIndex(pixel, dims);
     float4 ori = wf_ray_origin[idx];
     if (ori.w < 0.5f) {
         // Ray already terminated — mark miss.
@@ -463,9 +507,11 @@ void wf_extend(uint2 pixel, uint2 dims) {
         return;
     }
     float4 dir = wf_ray_dir[idx];
+
     Ray ray;
     ray.o = ori.xyz;
-    ray.u = dir.xyz;
+    ray.u = wf_ray_dir[idx].xyz;
+    //ray.u = dir.xyz;
 
     RayDesc rd;
     rd.Origin    = ray.o;
@@ -494,8 +540,12 @@ void wf_extend(uint2 pixel, uint2 dims) {
 
 // Stage 22: Shade — evaluate material at hit, trace shadow ray (NEE),
 //           sample BSDF for next bounce, update throughput & radiance.
-void wf_shade(uint2 pixel, uint2 dims) {
-    uint idx = pixelIndex(pixel, dims);
+void wf_shade(uint thread_id, uint2 dims) {
+    if (thread_id >= wf_active_count[0])
+        return;
+
+    uint idx = wf_active_indices[thread_id];
+    //uint idx = pixelIndex(pixel, dims);
     float4 ori = wf_ray_origin[idx];
     if (ori.w < 0.5f) return; // terminated
 
@@ -642,7 +692,7 @@ void wf_shade(uint2 pixel, uint2 dims) {
 
     wf_ray_origin[idx]  = float4(new_origin, 1.0f);
     wf_ray_dir[idx]     = float4(new_dir, bounce + 1.0f);
-    wf_throughput[idx]  = float4(tp, 0.0f);
+    wf_throughput[idx]  = float4(tp, pdf);
     wf_rng_state[idx]   = rng.state;
 }
 
@@ -651,11 +701,17 @@ void wf_accumulate(uint2 pixel, uint2 dims) {
     uint idx = pixelIndex(pixel, dims);
     float3 sample_radiance = wf_radiance[idx].xyz;
 
-    // Progressive accumulation
-    float  w       = 1.0f / float(push.frame + 1u);
-    float3 prev    = accum_image[pixel].xyz;
+    uint totalSamples = push.frame * push.spp + push.sampleIndex + 1u;
+    float w = 1.0f / float(totalSamples);
+    float3 prev = accum_image[pixel].xyz;
     float3 blended = lerp(prev, sample_radiance, w);
     accum_image[pixel] = float4(blended, 1.0f);
+
+    // Progressive accumulation
+    //float  w       = 1.0f / float(push.frame + 1u);
+    //float3 prev    = accum_image[pixel].xyz;
+    //float3 blended = lerp(prev, sample_radiance, w);
+    //accum_image[pixel] = float4(blended, 1.0f);
 
     float3 display = blended;
 
@@ -666,6 +722,31 @@ void wf_accumulate(uint2 pixel, uint2 dims) {
     }
 
     output_image[pixel] = float4(display, 1.0f);
+}
+
+// Stage 24: Compaction - Remove idle and dead threads
+void wf_compact(uint thread_id) {
+    if (thread_id >= wf_active_count[0]) return;
+    uint idx = wf_active_indices[thread_id];
+
+    // if ray still alive, add to next bounce's active list
+    if (wf_ray_origin[idx].w > 0.5f) {
+        uint slot;
+        InterlockedAdd(wf_active_count[1], 1u, slot);
+        wf_active_indices[slot] = idx;
+    }
+}
+
+//Stage 25
+void wf_prepare_indirect() {
+    uint active = wf_active_count[1];
+    wf_active_count[0] = active; // promote next count to current
+    wf_active_count[1] = 0u;     // reset for next compaction
+
+    // write VkDispatchIndirectCommand — ceil(active / 64) groups
+    wf_indirect_args[0] = (active + 63u) / 64u;
+    wf_indirect_args[1] = 1u;
+    wf_indirect_args[2] = 1u;
 }
 
 // Entry points ***************************************************************
@@ -689,7 +770,17 @@ void main(uint3 dispatch_id: SV_DispatchThreadID) {
 
     // Wavefront stages (dispatched per-bounce from CPU)
     if (push.stage == 20) { wf_generate(pixel, dims);    return; }
-    if (push.stage == 21) { wf_extend(pixel, dims);      return; }
-    if (push.stage == 22) { wf_shade(pixel, dims);       return; }
     if (push.stage == 23) { wf_accumulate(pixel, dims);  return; }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void main_1d(uint3 dispatch_id: SV_DispatchThreadID) {
+    uint2 dims;
+    output_image.GetDimensions(dims.x, dims.y);
+
+    if (push.stage == 21) { wf_extend(dispatch_id.x, dims); return; }
+    if (push.stage == 22) { wf_shade(dispatch_id.x, dims);  return; }
+    if (push.stage == 24) { wf_compact(dispatch_id.x);      return; }
+    if (push.stage == 25) { wf_prepare_indirect();           return; }
 }
